@@ -631,14 +631,29 @@ func (tx *Tx) DestroyEmail(emailID string) error {
 	return tx.destroy(emailID, mboxes)
 }
 
+// keepDeletedDraft records a destroyed draft for Store.DeletedDraft and drops
+// the records past the grace period.
+func (tx *Tx) keepDeletedDraft(e model.IndexEmail) error {
+	now := time.Now().UTC()
+	if err := tx.db.Where("deleted_at <= ?", now.Add(-DeletedDraftGrace)).Delete(&model.IndexDeletedDraft{}).Error; err != nil {
+		return err
+	}
+	return tx.db.Save(&model.IndexDeletedDraft{EmailID: e.ID, BodyStructure: e.BodyStructure, DeletedAt: now}).Error
+}
+
 func (tx *Tx) destroy(emailID string, mboxes []string) error {
 	var e model.IndexEmail
-	err := tx.db.Select("id", "thread_id", "orphaned_from").Where("id = ?", emailID).First(&e).Error
+	err := tx.db.Select("id", "thread_id", "orphaned_from", "draft", "body_structure").Where("id = ?", emailID).First(&e).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if e.Draft {
+		if err := tx.keepDeletedDraft(e); err != nil {
+			return err
+		}
 	}
 	if e.OrphanedFrom != "" {
 		mboxes = append(mboxes, e.OrphanedFrom)

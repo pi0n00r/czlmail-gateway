@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,8 +31,16 @@ type gmailEnv struct {
 
 func newGmailEnv(t *testing.T) *gmailEnv {
 	t.Helper()
+	return newGmailEnvWith(t, gmailtest.Options{HideDraftFlag: true})
+}
+
+// newGmailEnvWith is newGmailEnv with other fake-server options (Account and
+// Tokens are filled in).
+func newGmailEnvWith(t *testing.T, opts gmailtest.Options) *gmailEnv {
+	t.Helper()
 	e := &gmailEnv{provider: oauthtest.New(t)}
-	e.mail = gmailtest.New(t, gmailtest.Options{Account: gmailAccount, Tokens: e.provider, HideDraftFlag: true})
+	opts.Account, opts.Tokens = gmailAccount, e.provider
+	e.mail = gmailtest.New(t, opts)
 	e.api = gmailtest.NewAPI(t, e.provider, e.mail)
 	e.gw = Start(t)
 	e.cred = e.gw.NewUser(t)
@@ -487,6 +496,70 @@ func TestGmailAppendDraft(t *testing.T) {
 	}
 }
 
+// blockingWriter holds the connection streaming into it until release closes.
+type blockingWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    bool
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	if !w.once {
+		w.once = true
+		close(w.started)
+		<-w.release
+	}
+	return len(p), nil
+}
+
+// A draft is read right after it was appended, on a pooled connection that had
+// All Mail selected from before the APPEND (made on the other connection): the
+// session has not seen the new UID, and Gmail answers the UID FETCH with nothing
+// until a NOOP. This was "message gone from the server" when sending right
+// after saving.
+func TestGmailFetchDraftOnStaleConnection(t *testing.T) {
+	e := newGmailEnvWith(t, gmailtest.Options{HideDraftFlag: true, LazyExists: true})
+	e.mail.MustAdd(gmailtest.Inbox, imaptest.Sample("first"))
+	e.mail.MustAdd(gmailtest.Inbox, imaptest.Sample("second"))
+	acct := string(e.gw.AddGmailUpstream(t, e.cred, e.mail, e.api, e.provider))
+	ctx := context.Background()
+	g := e.up(t, acct)
+	first, second := e.emailBySubject(t, acct, "first").ID, e.emailBySubject(t, acct, "second").ID
+
+	// Both work connections end up idle with All Mail selected: A is held by a
+	// stalled read while B serves another one.
+	hold := func() func() {
+		bw := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- g.FetchRaw(ctx, first, bw) }()
+		<-bw.started
+		return func() {
+			close(bw.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	unhold := hold()
+	if err := g.FetchRaw(ctx, second, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	unhold()
+	// One connection appends; while it is held, the read gets the other one,
+	// whose last command was before the APPEND.
+	id, _, err := g.Append(ctx, e.mailboxes(t, acct)[`\Draft`].ID, imaptest.Sample("fresh draft"), []string{"$draft", "$seen"}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unhold = hold()
+	defer unhold()
+
+	var buf bytes.Buffer
+	if err := g.FetchRaw(ctx, id, &buf); err != nil || !strings.Contains(buf.String(), "Subject: fresh draft") {
+		t.Fatalf("FetchRaw of the fresh draft: %v %q", err, firstLine(buf.String(), "Subject:"))
+	}
+}
+
 func firstLine(s, prefix string) string {
 	for _, l := range strings.Split(s, "\n") {
 		if strings.HasPrefix(l, prefix) {
@@ -827,5 +900,98 @@ func TestGmailIdentityNameFromSentMail(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Name != "Test User" {
 		t.Fatalf("identities %+v, want the name from Sent", list)
+	}
+}
+
+// blobHTTP uploads (body non-nil) or downloads a blob and returns the status and body.
+func (e *gmailEnv) blobHTTP(t *testing.T, acct, blobID string, body []byte) (int, []byte) {
+	t.Helper()
+	var req *http.Request
+	if body != nil {
+		req, _ = http.NewRequest("POST", e.gw.URL+"/jmap/upload/"+acct+"/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/pdf")
+	} else {
+		req, _ = http.NewRequest("GET", e.gw.URL+"/jmap/download/"+acct+"/"+blobID+"/report.pdf", nil)
+	}
+	req.SetBasicAuth(e.cred.Email, e.cred.AppPassword)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// A client saving a draft as create-new + destroy-old may keep referencing the
+// first draft's attachment blob (p<emailId>.<part>) after that draft is gone:
+// within the grace period it still resolves from the cache.
+func TestGmailDeletedDraftPartBlob(t *testing.T) {
+	e := newGmailEnv(t)
+	e.mail.MustAdd(gmailtest.Inbox, multipartSample("received report"))
+	acct := string(e.gw.AddGmailUpstream(t, e.cred, e.mail, e.api, e.provider))
+	inboxID := e.emailBySubject(t, acct, "received report").ID
+	drafts := e.mailboxes(t, acct)[`\Draft`].ID
+
+	st, b := e.blobHTTP(t, acct, "", pdfBytes)
+	var up struct {
+		BlobID string `json:"blobId"`
+	}
+	if err := json.Unmarshal(b, &up); st != 200 || err != nil || up.BlobID == "" {
+		t.Fatalf("upload %d %s", st, b)
+	}
+	draft := func(blobID string) map[string]any {
+		return map[string]any{
+			"mailboxIds": map[string]bool{drafts: true}, "keywords": map[string]bool{"$draft": true, "$seen": true},
+			"from": []map[string]string{{"email": gmailAccount}}, "subject": "report draft",
+			"textBody":    []map[string]string{{"partId": "1", "type": "text/plain"}},
+			"bodyValues":  map[string]any{"1": map[string]string{"value": "see attached"}},
+			"attachments": []map[string]string{{"blobId": blobID, "type": "application/pdf", "name": "report.pdf"}},
+		}
+	}
+	save := func(blobID string, destroy ...string) (string, map[string]any) {
+		t.Helper()
+		args := map[string]any{"accountId": acct, "create": map[string]any{"d": draft(blobID)}}
+		if len(destroy) > 0 {
+			args["destroy"] = destroy
+		}
+		_, res := e.jmapCall(t, "Email/set", args)
+		c, _ := res["created"].(map[string]any)
+		if c["d"] == nil {
+			return "", res
+		}
+		return c["d"].(map[string]any)["id"].(string), res
+	}
+
+	first, res := save(up.BlobID)
+	if first == "" {
+		t.Fatalf("first draft: %v", res)
+	}
+	_, res = e.jmapCall(t, "Email/get", map[string]any{"accountId": acct, "ids": []string{first}, "properties": []string{"attachments"}})
+	part := res["list"].([]any)[0].(map[string]any)["attachments"].([]any)[0].(map[string]any)["blobId"].(string)
+
+	// Second save: built from the first draft's part, which is destroyed.
+	second, res := save(part, first)
+	if second == "" || len(res["destroyed"].([]any)) != 1 {
+		t.Fatalf("second draft: %v", res)
+	}
+	// Third save still names the first draft's part.
+	if third, res := save(part, second); third == "" {
+		t.Fatalf("third draft from the deleted draft's part: %v", res)
+	}
+	if st, b := e.blobHTTP(t, acct, part, nil); st != 200 || !bytes.Equal(b, pdfBytes) {
+		t.Fatalf("download of the deleted draft's part: %d %q", st, b)
+	}
+	// Only drafts are kept: a received email's part goes with it, cached or not.
+	_, res = e.jmapCall(t, "Email/get", map[string]any{"accountId": acct, "ids": []string{inboxID}, "properties": []string{"attachments"}})
+	inboxPart := res["list"].([]any)[0].(map[string]any)["attachments"].([]any)[0].(map[string]any)["blobId"].(string)
+	if st, _ := e.blobHTTP(t, acct, inboxPart, nil); st != 200 {
+		t.Fatalf("download of the received part: %d", st)
+	}
+	if _, res := e.jmapCall(t, "Email/set", map[string]any{"accountId": acct, "destroy": []string{inboxID}}); len(res["destroyed"].([]any)) != 1 {
+		t.Fatalf("destroy: %v", res)
+	}
+	if st, _ := e.blobHTTP(t, acct, inboxPart, nil); st != 404 {
+		t.Fatalf("part of a destroyed received email: %d, want 404", st)
 	}
 }

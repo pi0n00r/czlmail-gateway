@@ -28,6 +28,11 @@ type Options struct {
 	// real Gmail does for drafts seen from All Mail: there the draft shows only in
 	// X-GM-LABELS. Off by default.
 	HideDraftFlag bool
+	// LazyExists makes UID commands leave new messages of the selected folder
+	// unannounced, as Gmail does at times: a session that selected a folder
+	// before another connection appended to it finds nothing at the new UID
+	// until NOOP (or a plain command) delivers the EXISTS. Off by default.
+	LazyExists bool
 }
 
 // Server is a fake Gmail IMAP server for one account.

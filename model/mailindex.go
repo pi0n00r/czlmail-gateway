@@ -125,6 +125,18 @@ type IndexEmailRef struct {
 
 func (IndexEmailRef) TableName() string { return "email_refs" }
 
+// IndexDeletedDraft keeps the body structure of a destroyed draft for
+// mailindex.DeletedDraftGrace, so its part blobs still resolve from the mail
+// cache: clients save a draft as create-new + destroy-old and may reference
+// the old one's parts afterwards (mail blob ids are not content-addressed).
+type IndexDeletedDraft struct {
+	EmailID       string    `gorm:"primaryKey;size:32"`
+	BodyStructure string    `gorm:"type:text;not null"` // "" when indexed without one
+	DeletedAt     time.Time `gorm:"index;not null"`
+}
+
+func (IndexDeletedDraft) TableName() string { return "deleted_drafts" }
+
 // IndexChange is one changelog entry.
 type IndexChange struct {
 	Seq       int64     `gorm:"primaryKey;autoIncrement:false;index:idx_changelog_type_seq,priority:2"`

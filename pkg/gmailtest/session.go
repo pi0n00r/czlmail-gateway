@@ -119,7 +119,7 @@ func (ss *session) dispatch(tag, name, args, full string) error {
 		}
 		return nil
 	}
-	if name != "FETCH" && name != "STORE" && name != "SEARCH" && name != "LOGOUT" {
+	if name != "FETCH" && name != "STORE" && name != "SEARCH" && name != "LOGOUT" && (name != "UID" || !ss.s.opts.LazyExists) {
 		ss.pushUpdates()
 	}
 	if ss.authd || name == "CAPABILITY" || name == "NOOP" || name == "ID" {

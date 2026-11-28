@@ -86,7 +86,7 @@ func (ss *session) fetch(p *parser, uid bool) error {
 
 	ss.s.mu.Lock()
 	defer ss.s.mu.Unlock()
-	if uid {
+	if uid && !ss.s.opts.LazyExists {
 		ss.pushUpdatesLocked()
 	}
 	targets, err := ss.targetsLocked(set, uid)

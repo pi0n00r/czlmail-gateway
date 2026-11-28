@@ -86,7 +86,7 @@ func Open(dataDir, accountID string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.AutoMigrate(&model.IndexMeta{}, &model.IndexMailbox{}, &model.IndexEmail{}, &model.IndexMembership{}, &model.IndexEmailRef{}, &model.IndexChange{}); err != nil {
+	if err := db.AutoMigrate(&model.IndexMeta{}, &model.IndexMailbox{}, &model.IndexEmail{}, &model.IndexMembership{}, &model.IndexEmailRef{}, &model.IndexChange{}, &model.IndexDeletedDraft{}); err != nil {
 		database.Close(db)
 		return nil, fmt.Errorf("migrate index: %w", err)
 	}
@@ -119,6 +119,17 @@ func (s *Store) Close() error { return database.Close(s.db) }
 
 // DB is the index database for reads. Writes go through Write only.
 func (s *Store) DB() *gorm.DB { return s.db }
+
+// DeletedDraftGrace is how long a destroyed draft's parts stay resolvable.
+const DeletedDraftGrace = 24 * time.Hour
+
+// DeletedDraft returns the body structure of a draft destroyed within
+// DeletedDraftGrace.
+func (s *Store) DeletedDraft(emailID string) (string, bool) {
+	var d model.IndexDeletedDraft
+	err := s.db.Where("email_id = ? AND deleted_at > ?", emailID, time.Now().UTC().Add(-DeletedDraftGrace)).Limit(1).Find(&d).Error
+	return d.BodyStructure, err == nil && d.EmailID != ""
+}
 
 // Meta returns a copy of the index metadata.
 func (s *Store) Meta() model.IndexMeta {

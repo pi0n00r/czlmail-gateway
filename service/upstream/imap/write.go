@@ -571,12 +571,23 @@ func (u *Upstream) FetchSection(ctx context.Context, emailID, section string, w 
 		return err
 	}
 	return u.withConn(ctx, func(c *imapc.Client) error {
+		reused := true
 		if sel := c.Selected(); sel == nil || sel.Name != m.Name {
 			if _, err := c.Select(ctx, m.Name, imapc.SelectOptions{ReadOnly: true}); err != nil {
 				return err
 			}
+			reused = false
 		}
 		found, err := c.FetchBody(ctx, ms.UID, section, w)
+		if err == nil && !found && reused {
+			// A pooled connection that had the folder selected before another
+			// connection appended to it has not been told of the new UID yet, and
+			// a UID FETCH beyond what the session knows answers nothing (Gmail):
+			// NOOP brings the EXISTS, then the message is there.
+			if err = c.Noop(ctx); err == nil {
+				found, err = c.FetchBody(ctx, ms.UID, section, w)
+			}
+		}
 		if err != nil {
 			return err
 		}

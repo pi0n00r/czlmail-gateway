@@ -1,11 +1,14 @@
 package mail
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 
+	"github.com/woodchen-ink/czlmail-gateway/pkg/imapc"
 	"github.com/woodchen-ink/czlmail-gateway/pkg/jmapserver"
 	"github.com/woodchen-ink/czlmail-gateway/service/upstream"
 )
@@ -73,7 +76,7 @@ func (s *Service) openBlob(ctx context.Context, accountID, blobID string) (io.Re
 	}
 	m := msgs[emailID]
 	if m == nil {
-		return nil, 0, jmapserver.ErrBlobNotFound
+		return s.openDeletedDraftBlob(a, emailID, section)
 	}
 	encoding := ""
 	if section != "" {
@@ -101,6 +104,69 @@ func (s *Service) openBlob(ctx context.Context, accountID, blobID string) (io.Re
 			return nil, 0, blobError(err, a)
 		}
 	}
+	return decodedBlob(f, encoding)
+}
+
+// openDeletedDraftBlob serves a blob of a draft destroyed less than
+// mailindex.DeletedDraftGrace ago, from the cache only (the message is gone
+// from the server). A client saving a draft as create-new + destroy-old may
+// still reference the old draft's parts; those were read, and so cached, when
+// the next draft was built from them.
+func (s *Service) openDeletedDraftBlob(a *account, emailID, section string) (io.ReadCloser, int64, error) {
+	structure, ok := a.idx.DeletedDraft(emailID)
+	if !ok {
+		return nil, 0, jmapserver.ErrBlobNotFound
+	}
+	if structure == "" && section != "" {
+		return s.deletedDraftRawPart(a, emailID, section)
+	}
+	encoding := ""
+	if section != "" {
+		root := &imapc.BodyPart{}
+		if err := json.Unmarshal([]byte(structure), root); err != nil {
+			return nil, 0, jmapserver.ErrBlobNotFound
+		}
+		pt := buildBody(root).byID[section]
+		if pt == nil {
+			return nil, 0, jmapserver.ErrBlobNotFound
+		}
+		encoding = pt.node.Encoding
+	}
+	f, cached := s.cache.Peek(cacheKey(a.id, emailID, section))
+	if !cached {
+		return nil, 0, jmapserver.ErrBlobNotFound
+	}
+	return decodedBlob(f, encoding)
+}
+
+// deletedDraftRawPart cuts a part out of a deleted draft that was indexed
+// without BODYSTRUCTURE: its parts were served from the whole message, which
+// is what the cache holds.
+func (s *Service) deletedDraftRawPart(a *account, emailID, section string) (io.ReadCloser, int64, error) {
+	f, cached := s.cache.Peek(cacheKey(a.id, emailID, ""))
+	if !cached {
+		return nil, 0, jmapserver.ErrBlobNotFound
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxRawParse+1))
+	f.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(raw) > maxRawParse {
+		return nil, 0, jmapserver.ErrBlobNotFound
+	}
+	rm := parseRawMessage(raw)
+	pt := buildBody(rm.root).byID[section]
+	if pt == nil {
+		return nil, 0, jmapserver.ErrBlobNotFound
+	}
+	data, _ := decodeTransfer(rm.sections[section], pt.node.Encoding)
+	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+}
+
+// decodedBlob reads a cached section without its transfer encoding; the size
+// is -1 when only decoding tells it.
+func decodedBlob(f *File, encoding string) (io.ReadCloser, int64, error) {
 	switch strings.ToLower(encoding) {
 	case "base64", "quoted-printable":
 		return readCloser{Reader: transferReader(f, encoding), Closer: f}, -1, nil
