@@ -6,7 +6,7 @@ require (
 	git.sr.ht/~rockorager/go-jmap v0.5.3
 	github.com/emersion/go-imap/v2 v2.0.0-beta.9
 	github.com/glebarez/sqlite v1.11.0
-	github.com/woodchen-ink/go-web-utils v1.10.0
+	github.com/woodchen-ink/go-web-utils v1.10.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.62.0
 	golang.org/x/oauth2 v0.37.0
