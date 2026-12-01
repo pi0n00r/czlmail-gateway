@@ -127,6 +127,58 @@ func TestStatesAndChanges(t *testing.T) {
 	}
 }
 
+// Gmail: flags arrive through the hidden All Mail folder while the email is in
+// INBOX by label. Reading it must change INBOX's counts, or clients keep a stale
+// unread count (All Mail's own change is filtered out of Mailbox/changes).
+func TestSeenThroughHiddenFolderCountsLabels(t *testing.T) {
+	s := open(t)
+	all := &model.IndexMailbox{Name: "[Gmail]/All Mail", Hidden: true}
+	inbox := &model.IndexMailbox{Name: "INBOX", Role: "inbox", Virtual: true}
+	other := &model.IndexMailbox{Name: "Work", Virtual: true}
+	var a, b *model.IndexEmail
+	write(t, s, func(tx *mailindex.Tx) error {
+		for _, m := range []*model.IndexMailbox{all, inbox, other} {
+			if err := tx.CreateMailbox(m); err != nil {
+				return err
+			}
+		}
+		a, b = email("a@x"), email("b@x")
+		if err := tx.CreateEmail(a, nil, all.ID, 1, 0); err != nil {
+			return err
+		}
+		if err := tx.CreateEmail(b, []string{"a@x"}, all.ID, 2, 0); err != nil {
+			return err
+		}
+		if err := tx.SetVirtual(a.ID, 1, []string{inbox.ID}); err != nil {
+			return err
+		}
+		if err := tx.SetVirtual(b.ID, 2, []string{other.ID}); err != nil {
+			return err
+		}
+		tx.SetReady()
+		return nil
+	})
+	start, _ := s.State(mailindex.TypeMailbox)
+	write(t, s, func(tx *mailindex.Tx) error {
+		return tx.SetKeywords(all.ID, 1, mailindex.FlagsToKeywords([]string{`\Seen`}), 5)
+	})
+	mc, _ := s.Changes(mailindex.TypeMailbox, start, 0)
+	want := []string{all.ID, inbox.ID, other.ID} // other: same thread, unreadThreads
+	slices.Sort(want)
+	got := slices.Sorted(slices.Values(mc.Updated))
+	if !slices.Equal(got, want) || !mc.CountsOnly {
+		t.Fatalf("mailbox changes %+v, want %v", mc, want)
+	}
+	// A flag that is not $seen / $draft leaves the counts alone.
+	mid, _ := s.State(mailindex.TypeMailbox)
+	write(t, s, func(tx *mailindex.Tx) error {
+		return tx.SetKeywords(all.ID, 1, mailindex.FlagsToKeywords([]string{`\Seen`, `\Flagged`}), 6)
+	})
+	if now, _ := s.State(mailindex.TypeMailbox); now != mid {
+		t.Fatalf("flagged changed mailbox state %s -> %s", mid, now)
+	}
+}
+
 func TestOrphansAndMoves(t *testing.T) {
 	s := open(t)
 	inbox := &model.IndexMailbox{Name: "INBOX"}

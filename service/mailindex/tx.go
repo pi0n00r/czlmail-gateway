@@ -707,7 +707,7 @@ func (tx *Tx) SetKeywords(mailboxID string, uid uint32, kw Keywords, modseq uint
 		}
 	}
 	var e model.IndexEmail
-	if err := tx.db.Select("id", "keywords", "seen").Where("id = ?", m.EmailID).First(&e).Error; err != nil {
+	if err := tx.db.Select("id", "thread_id", "keywords", "seen", "draft").Where("id = ?", m.EmailID).First(&e).Error; err != nil {
 		return err
 	}
 	enc := kw.JSON()
@@ -721,8 +721,26 @@ func (tx *Tx) SetKeywords(mailboxID string, uid uint32, kw Keywords, modseq uint
 		return err
 	}
 	tx.record(TypeEmail, e.ID, KindUpdated)
-	if e.Seen != kw["$seen"] {
-		tx.record(TypeMailbox, mailboxID, KindCounts)
+	if e.Seen != kw["$seen"] || e.Draft != kw["$draft"] {
+		return tx.threadCounts(e.ThreadID)
+	}
+	return nil
+}
+
+// threadCounts marks the counts of every mailbox holding an email of the thread
+// as changed: unreadEmails of the email's own mailboxes and unreadThreads of the
+// rest. The flags arrive through one folder (Gmail's hidden All Mail), so that
+// folder alone is not enough: its change never reaches clients, and INBOX kept
+// a stale unread count under the new state.
+func (tx *Tx) threadCounts(threadID string) error {
+	var mboxes []string
+	err := tx.db.Raw(`SELECT DISTINCT m.mailbox_id FROM memberships m JOIN emails e ON e.id = m.email_id
+		WHERE e.thread_id = ? ORDER BY m.mailbox_id`, threadID).Scan(&mboxes).Error
+	if err != nil {
+		return err
+	}
+	for _, m := range mboxes {
+		tx.record(TypeMailbox, m, KindCounts)
 	}
 	return nil
 }
