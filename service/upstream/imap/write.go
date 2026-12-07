@@ -217,11 +217,20 @@ func (u *Upstream) moveLocked(ctx context.Context, c *imapc.Client, states map[s
 func (u *Upstream) rebindOrResync(ctx context.Context, c *imapc.Client, states map[string]string, list []placed, src, dest *model.IndexMailbox, cu *imapc.CopyUID) error {
 	if cu != nil && cu.UIDValidity == dest.UIDValidity {
 		mapping := cu.Map()
+		keys, err := u.movedKeys(ctx, c, dest, list, mapping)
+		if err != nil {
+			return err
+		}
 		return u.commit(states, func(tx *mailindex.Tx) error {
 			for _, p := range list {
 				if to, ok := mapping[p.uid]; ok {
 					if err := tx.Rebind(p.emailID, src.ID, p.uid, dest.ID, to); err != nil {
 						return err
+					}
+					if key, ok := keys[to]; ok {
+						if err := tx.UpdateUpstreamID(p.emailID, key); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -232,6 +241,54 @@ func (u *Upstream) rebindOrResync(ctx context.Context, c *imapc.Client, states m
 		return err
 	}
 	return u.resync(ctx, c, states, dest.Name, src.Name)
+}
+
+// movedKeys refreshes stable server identities that can change when an IMAP
+// MOVE crosses storage formats. COPYUID proves the new UID, not its X-GUID.
+func (u *Upstream) movedKeys(ctx context.Context, c *imapc.Client, dest *model.IndexMailbox, list []placed, mapping map[uint32]uint32) (map[uint32]string, error) {
+	caps := u.serverCaps()
+	if !caps.objectID && !caps.xguid && len(u.opts.Dialect.FetchItems) == 0 {
+		return nil, nil
+	}
+	wanted := map[uint32]bool{}
+	uids := make(imapc.UIDSet, 0, len(list))
+	for _, p := range list {
+		if to, ok := mapping[p.uid]; ok && !wanted[to] {
+			wanted[to] = true
+			uids = append(uids, to)
+		}
+	}
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	sel, err := c.Select(ctx, dest.Name, imapc.SelectOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	if dest.UIDValidity != 0 && sel.UIDValidity != dest.UIDValidity {
+		return nil, &upstream.Error{Kind: upstream.KindUnreachable, Op: "move", Err: errStaleUIDs}
+	}
+	items := []string{"UID"}
+	if caps.objectID {
+		items = append(items, "EMAILID")
+	} else if caps.xguid {
+		items = append(items, "X-GUID")
+	}
+	items = append(items, u.opts.Dialect.FetchItems...)
+	keys := make(map[uint32]string, len(uids))
+	if err := c.Fetch(ctx, uids.Compact(), items, imapc.FetchOptions{UID: true}, func(m *imapc.Message) {
+		if wanted[m.UID] {
+			keys[m.UID] = u.stableKey(m)
+		}
+	}, nil); err != nil {
+		return nil, err
+	}
+	for uid := range wanted {
+		if keys[uid] == "" {
+			return nil, fmt.Errorf("move destination UID %d has no stable identity; sync required", uid)
+		}
+	}
+	return keys, nil
 }
 
 // resync runs a sync round for some folders inside a write (the op lock is held).

@@ -546,6 +546,13 @@ func (tx *Tx) Rebind(emailID, fromMailbox string, fromUID uint32, toMailbox stri
 	return nil
 }
 
+// UpdateUpstreamID records the server identity of a message after a move.
+// It is index metadata, not a JMAP-visible Email change.
+func (tx *Tx) UpdateUpstreamID(emailID, upstreamID string) error {
+	return tx.db.Model(&model.IndexEmail{}).Where("id = ?", emailID).
+		Update("upstream_id", upstreamID).Error
+}
+
 // RemoveMailbox deletes a mailbox row whose emails were detached (the folder is
 // gone upstream; its messages may turn up elsewhere in the same round).
 func (tx *Tx) RemoveMailbox(id string) error {
